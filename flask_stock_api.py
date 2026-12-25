@@ -7,7 +7,7 @@ Four JSON endpoints backed by Yahoo Finance (via yfinance):
   POST /api/insights                     JSON: history series, or symbol + dates
 
 Install and run:
-  python3 -m pip install flask yfinance
+  python3 -m pip install -r requirements.txt
   python3 flask_stock_api.py
 
 The app listens on http://127.0.0.1:5000 with no authentication.
@@ -27,6 +27,7 @@ Examples:
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from datetime import datetime, timedelta
@@ -37,9 +38,13 @@ from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # 1 MiB
 
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9.\-^=]{1,20}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_INSIGHT_ROWS = 5000
+MAX_DATE_SPAN_DAYS = 3660
+logger = logging.getLogger(__name__)
 
 
 class ApiError(Exception):
@@ -70,6 +75,11 @@ def handle_not_found(_exc):
 @app.errorhandler(405)
 def handle_method_not_allowed(_exc):
     return error_response("Method not allowed", 405)
+
+
+@app.errorhandler(413)
+def handle_request_too_large(_exc):
+    return error_response("Request body is too large", 413)
 
 
 @app.errorhandler(Exception)
@@ -105,7 +115,7 @@ def require_symbol(raw: Any) -> str:
         raise ApiError("Company symbol must be a string", 400)
     symbol = raw.strip().upper()
     if not SYMBOL_RE.match(symbol):
-        raise ApiError("Invalid company symbol", 400, {"symbol": raw})
+        raise ApiError("Invalid company symbol", 400)
     return symbol
 
 
@@ -113,11 +123,11 @@ def parse_date(raw: Any, field: str) -> datetime:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         raise ApiError(f"Missing {field}", 400)
     if not isinstance(raw, str) or not DATE_RE.match(raw.strip()):
-        raise ApiError(f"{field} must be YYYY-MM-DD", 400, {field: raw})
+        raise ApiError(f"{field} must be YYYY-MM-DD", 400)
     try:
         return datetime.strptime(raw.strip(), "%Y-%m-%d")
     except ValueError as exc:
-        raise ApiError(f"{field} is not a valid date", 400, {field: raw}) from exc
+        raise ApiError(f"{field} is not a valid date", 400) from exc
 
 
 def require_date_range(payload: dict[str, Any]) -> tuple[str, str, datetime, datetime]:
@@ -125,6 +135,8 @@ def require_date_range(payload: dict[str, Any]) -> tuple[str, str, datetime, dat
     end = parse_date(payload.get("end_date"), "end_date")
     if start > end:
         raise ApiError("start_date must be on or before end_date", 400)
+    if (end - start).days > MAX_DATE_SPAN_DAYS:
+        raise ApiError("Date range is too large", 400)
     return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"), start, end
 
 
@@ -144,11 +156,16 @@ def symbol_from_request(path_symbol: str | None) -> str:
     return require_symbol(path_symbol or query_symbol)
 
 
+def yahoo_failure(exc: Exception) -> ApiError:
+    logger.exception("Yahoo Finance request failed")
+    return ApiError("Yahoo Finance request failed", 502)
+
+
 def yahoo_ticker(symbol: str) -> yf.Ticker:
     try:
         return yf.Ticker(symbol)
     except Exception as exc:
-        raise ApiError("Yahoo Finance request failed", 502, {"reason": str(exc)}) from exc
+        raise yahoo_failure(exc) from exc
 
 
 def yahoo_info(symbol: str) -> dict[str, Any]:
@@ -156,7 +173,7 @@ def yahoo_info(symbol: str) -> dict[str, Any]:
     try:
         info = ticker.info or {}
     except Exception as exc:
-        raise ApiError("Yahoo Finance request failed", 502, {"reason": str(exc)}) from exc
+        raise yahoo_failure(exc) from exc
     if not isinstance(info, dict):
         raise ApiError("Yahoo Finance request failed", 502)
     return info
@@ -204,7 +221,7 @@ def fetch_history_rows(symbol: str, start: datetime, end: datetime) -> list[dict
             auto_adjust=False,
         )
     except Exception as exc:
-        raise ApiError("Yahoo Finance request failed", 502, {"reason": str(exc)}) from exc
+        raise yahoo_failure(exc) from exc
 
     if frame is None or frame.empty:
         info = yahoo_info(symbol)
@@ -250,6 +267,8 @@ def normalize_history_series(raw: Any) -> list[dict[str, Any]]:
         raw = raw["rows"]
     if not isinstance(raw, list) or not raw:
         raise ApiError("Historical series must be a non-empty list", 400)
+    if len(raw) > MAX_INSIGHT_ROWS:
+        raise ApiError("Historical series is too long", 400)
 
     rows = []
     for index, item in enumerate(raw):
@@ -259,9 +278,14 @@ def normalize_history_series(raw: Any) -> list[dict[str, Any]]:
         high = item.get("high", item.get("High", close))
         low = item.get("low", item.get("Low", close))
         date_value = item.get("date", item.get("Date"))
+        normalized_date = None
+        if date_value is not None:
+            if not isinstance(date_value, str):
+                raise ApiError(f"Historical row {index} date must be YYYY-MM-DD", 400)
+            normalized_date = parse_date(date_value.strip()[:10], f"Historical row {index} date").strftime("%Y-%m-%d")
         rows.append(
             {
-                "date": str(date_value)[:10] if date_value is not None else None,
+                "date": normalized_date,
                 "close": _as_float(close, "close", index),
                 "high": _as_float(high, "high", index),
                 "low": _as_float(low, "low", index),
@@ -436,10 +460,13 @@ def analytical_insights():
         resolved_symbol = require_symbol(symbol) if symbol else None
         resolved_start = start_date.strip() if isinstance(start_date, str) and start_date.strip() else None
         resolved_end = end_date.strip() if isinstance(end_date, str) and end_date.strip() else None
-        if resolved_start:
-            parse_date(resolved_start, "start_date")
-        if resolved_end:
-            parse_date(resolved_end, "end_date")
+        start_parsed = parse_date(resolved_start, "start_date") if resolved_start else None
+        end_parsed = parse_date(resolved_end, "end_date") if resolved_end else None
+        if start_parsed and end_parsed:
+            if start_parsed > end_parsed:
+                raise ApiError("start_date must be on or before end_date", 400)
+            if (end_parsed - start_parsed).days > MAX_DATE_SPAN_DAYS:
+                raise ApiError("Date range is too large", 400)
     else:
         resolved_symbol = require_symbol(symbol)
         resolved_start, resolved_end, start, end = require_date_range(payload)
